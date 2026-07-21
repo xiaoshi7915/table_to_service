@@ -35,7 +35,11 @@ class RAGState(TypedDict):
     db_config: DatabaseConfig
     selected_tables: List[str]  # 用户选择的表
     conversation_history: List[Dict[str, str]]  # 对话历史
-    
+    user_id: Optional[int]
+    client_ip: Optional[str]
+    audit_db: Any
+    session_id: Optional[int]
+
     # 中间状态
     schema_info: Dict[str, Any]  # Schema信息
     retrieved_contexts: Dict[str, List[Document]]  # 检索到的上下文
@@ -54,6 +58,8 @@ class RAGState(TypedDict):
     final_result: Dict[str, Any]  # 最终结果
     chart_config: Optional[Dict[str, Any]]  # 图表配置
     explanation: str  # 解释说明
+    rag_trace: Dict[str, Any]  # 证据链与工具轨迹
+    contains_complex_sql: bool
 
 
 class RAGWorkflow:
@@ -65,7 +71,8 @@ class RAGWorkflow:
         terminology_retriever: BaseRetriever,
         sql_example_retriever: BaseRetriever,
         knowledge_retriever: BaseRetriever,
-        max_retries: int = 2  # 减少最大重试次数从3到2
+        max_retries: int = 2,  # 减少最大重试次数从3到2
+        llm_client: Any = None,
     ):
         """
         初始化RAG工作流
@@ -82,7 +89,8 @@ class RAGWorkflow:
         self.sql_example_retriever = sql_example_retriever
         self.knowledge_retriever = knowledge_retriever
         self.max_retries = max_retries
-        
+        self.llm_client = llm_client
+
         # 构建工作流图
         self.workflow = self._build_workflow()
     
@@ -208,45 +216,47 @@ class RAGWorkflow:
                 logger.warning(f"检索业务知识失败: {e}", exc_info=True)
                 return []
         
-        # 并行执行所有操作
+        # 串行执行 Schema 与三路检索（避免线程池与 LangChain/嵌入等非线程安全资源冲突）
         try:
-            # 使用线程池并行执行（因为这些操作主要是I/O密集型）
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-                schema_future = executor.submit(load_schema)
-                term_future = executor.submit(retrieve_terminologies)
-                sql_future = executor.submit(retrieve_sql_examples)
-                knowledge_future = executor.submit(retrieve_knowledge)
-                
-                # 等待所有任务完成
-                schema_info = schema_future.result()
-                terminologies = term_future.result()
-                sql_examples = sql_future.result()
-                knowledge = knowledge_future.result()
-            
+            schema_info = load_schema()
+            terminologies = retrieve_terminologies()
+            sql_examples = retrieve_sql_examples()
+            knowledge = retrieve_knowledge()
+
             state["schema_info"] = schema_info
             state["retrieved_contexts"] = {
                 "terminologies": terminologies,
                 "sql_examples": sql_examples,
-                "knowledge": knowledge
+                "knowledge": knowledge,
             }
-            
-            logger.info(f"并行加载完成：Schema包含 {len(schema_info['tables'])} 个表，"
-                       f"检索到 {len(terminologies)} 个术语，{len(sql_examples)} 个SQL示例，{len(knowledge)} 个知识条目")
-            
-            # 更新思考步骤
+
+            logger.info(
+                f"加载完成：Schema包含 {len(schema_info['tables'])} 个表，"
+                f"检索到 {len(terminologies)} 个术语，{len(sql_examples)} 个SQL示例，{len(knowledge)} 个知识条目"
+            )
+
+            try:
+                from app.core.nl2sql_metrics import record_retrieval_lane
+
+                record_retrieval_lane("terminology", len(terminologies) == 0)
+                record_retrieval_lane("sql_examples", len(sql_examples) == 0)
+                record_retrieval_lane("knowledge", len(knowledge) == 0)
+            except Exception:
+                pass
+
             state["thinking_steps"][-1]["status"] = "完成"
-            state["thinking_steps"][-1]["message"] = f"已加载 {len(schema_info['tables'])} 个表结构，检索到 {len(terminologies)} 个术语、{len(sql_examples)} 个SQL示例、{len(knowledge)} 个知识条目"
+            state["thinking_steps"][-1]["message"] = (
+                f"已加载 {len(schema_info['tables'])} 个表结构，检索到 {len(terminologies)} 个术语、"
+                f"{len(sql_examples)} 个SQL示例、{len(knowledge)} 个知识条目"
+            )
         except Exception as e:
-            logger.error(f"并行加载失败: {e}", exc_info=True)
-            # 降级到串行执行
+            logger.error(f"Schema与检索加载失败: {e}", exc_info=True)
             state["schema_info"] = load_schema()
             state["retrieved_contexts"] = {
                 "terminologies": retrieve_terminologies(),
                 "sql_examples": retrieve_sql_examples(),
-                "knowledge": retrieve_knowledge()
+                "knowledge": retrieve_knowledge(),
             }
-            # 更新思考步骤
             state["thinking_steps"][-1]["status"] = "完成"
             state["thinking_steps"][-1]["message"] = "Schema加载完成（降级到串行模式）"
         
@@ -273,7 +283,20 @@ class RAGWorkflow:
         # 限制数量（避免提示词过长）
         state["merged_context"] = unique_docs[:20]  # 最多20个文档
         logger.info(f"合并后得到 {len(state['merged_context'])} 个唯一文档")
-        
+
+        trace = state.setdefault("rag_trace", {})
+        ev = []
+        for cat, docs in retrieved.items():
+            for d in docs[:3]:
+                ev.append(
+                    {
+                        "lane": cat,
+                        "preview": (d.page_content or "")[:280],
+                        "metadata": dict(d.metadata or {}),
+                    }
+                )
+        trace["retrieval_evidence"] = ev
+
         return state
     
     def _build_prompt(self, state: RAGState) -> RAGState:
@@ -353,33 +376,53 @@ class RAGWorkflow:
             prompt = state["prompt"]
             
             with track_time("LLM SQL生成", logger):
-                # 调用LLM（使用LangChain标准接口）
+                sql_raw = None
+                trace = state.setdefault("rag_trace", {})
+                from app.core.config import settings
+                from .content_prefilter import pre_tool_strip_assistant_noise
+                from .forced_sql_tool import generate_sql_via_forced_tool
+
+                if settings.NL2SQL_FORCE_TOOL_ENABLED and self.llm_client:
+                    forced_sql, meta = generate_sql_via_forced_tool(
+                        self.llm_client,
+                        "你是数据库只读查询助手，必须通过工具 query_database 输出一条可执行 SQL。",
+                        prompt,
+                        temperature=float(getattr(self.llm_client, "temperature", 0.2) or 0.2),
+                        max_tokens=int(getattr(self.llm_client, "max_tokens", 2048) or 2048),
+                    )
+                    trace["forced_tool"] = meta
+                    if forced_sql:
+                        sql_raw = forced_sql
+
                 try:
-                    if hasattr(self.llm, 'invoke'):
-                        response = self.llm.invoke(prompt)
-                        sql_raw = response.content if hasattr(response, 'content') else str(response)
-                        
-                        # 检查是否是错误消息
-                        if sql_raw and ("LLM调用失败" in sql_raw or "调用失败" in sql_raw or "LLM客户端未初始化" in sql_raw):
-                            logger.error("LLM返回错误消息: %s", sql_raw[:200])
-                            raise ValueError(f"LLM调用失败: {sql_raw}")
-                    elif hasattr(self.llm, '_generate'):
-                        # 使用_generate方法
-                        result = self.llm._generate([prompt])
-                        if result.generations and result.generations[0]:
-                            sql_raw = result.generations[0][0].text
-                            # 检查是否是错误消息
-                            if sql_raw and ("生成失败" in sql_raw or "LLM调用失败" in sql_raw):
-                                raise ValueError(f"LLM生成失败: {sql_raw}")
+                    if sql_raw is None:
+                        if hasattr(self.llm, "invoke"):
+                            response = self.llm.invoke(prompt)
+                            sql_raw = response.content if hasattr(response, "content") else str(response)
+
+                            if sql_raw and (
+                                "LLM调用失败" in sql_raw or "调用失败" in sql_raw or "LLM客户端未初始化" in sql_raw
+                            ):
+                                logger.error("LLM返回错误消息: %s", sql_raw[:200])
+                                raise ValueError(f"LLM调用失败: {sql_raw}")
+                        elif hasattr(self.llm, "_generate"):
+                            result = self.llm._generate([prompt])
+                            if result.generations and result.generations[0]:
+                                sql_raw = result.generations[0][0].text
+                                if sql_raw and ("生成失败" in sql_raw or "LLM调用失败" in sql_raw):
+                                    raise ValueError(f"LLM生成失败: {sql_raw}")
+                            else:
+                                sql_raw = ""
                         else:
-                            sql_raw = ""
+                            sql_raw = str(self.llm(prompt))
+                            if sql_raw and ("调用失败" in sql_raw or "LLM" in sql_raw):
+                                raise ValueError(f"LLM调用失败: {sql_raw}")
+                        trace["sql_text_path"] = "langchain_llm"
                     else:
-                        # 降级方案：尝试直接调用
-                        sql_raw = str(self.llm(prompt))
-                        # 检查是否是错误消息
-                        if sql_raw and ("调用失败" in sql_raw or "LLM" in sql_raw):
-                            raise ValueError(f"LLM调用失败: {sql_raw}")
-                    
+                        trace["sql_text_path"] = "forced_tool_or_json"
+
+                    sql_raw = pre_tool_strip_assistant_noise(sql_raw or "")
+
                     # 提取SQL（移除可能的Markdown格式）
                     sql = self._extract_sql(sql_raw)
                     
@@ -523,7 +566,26 @@ class RAGWorkflow:
             # 增加重试计数，但不再重试（因为LLM调用失败）
             state["retry_count"] = state.get("retry_count", 0) + 1
             return state
-        
+
+        from .schema_sql_validator import validate_sql_tables_and_columns
+        from app.core.nl2sql_metrics import record_sql_schema_ast_block
+
+        ok_ast, ast_err = validate_sql_tables_and_columns(
+            sql,
+            db_config.db_type,
+            state["schema_info"],
+            state.get("selected_tables"),
+        )
+        if not ok_ast:
+            record_sql_schema_ast_block()
+            state["execution_error"] = ast_err
+            state["sql_execution_result"] = {"success": False, "error": ast_err}
+            state["retry_count"] = state.get("retry_count", 0) + 1
+            state["thinking_steps"][-1]["status"] = "失败"
+            state["thinking_steps"][-1]["message"] = (ast_err or "")[:200]
+            state.setdefault("rag_trace", {})["schema_ast_error"] = ast_err
+            return state
+
         try:
             # 从对话历史中提取参数值
             extracted_params = {}
@@ -558,8 +620,22 @@ class RAGWorkflow:
                 cache_ttl=600  # 10分钟
             )
             
-            # 传递提取的参数值
-            result = executor.execute(sql, params=extracted_params if extracted_params else None)
+            audit_extra = {
+                "user_id": state.get("user_id"),
+                "session_id": state.get("session_id"),
+                "data_source_id": db_config.id,
+                "client_ip": state.get("client_ip"),
+                "evidence_json": state.get("rag_trace", {}),
+            }
+            result = executor.execute(
+                sql,
+                params=extracted_params if extracted_params else None,
+                user_id=state.get("user_id"),
+                client_ip=state.get("client_ip"),
+                allowed_tables=state.get("selected_tables") or None,
+                audit_session=state.get("audit_db"),
+                audit_extra=audit_extra,
+            )
             
             if result["success"]:
                 state["sql_execution_result"] = {
@@ -955,7 +1031,11 @@ class RAGWorkflow:
         question: str,
         db_config: DatabaseConfig,
         selected_tables: Optional[List[str]] = None,
-        conversation_history: Optional[List[Dict[str, str]]] = None
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        user_id: Optional[int] = None,
+        client_ip: Optional[str] = None,
+        audit_db: Any = None,
+        session_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         运行工作流
@@ -985,7 +1065,13 @@ class RAGWorkflow:
             final_result={},
             chart_config=None,
             explanation="",
-            conversation_history=conversation_history or []  # 保存对话历史
+            conversation_history=conversation_history or [],
+            user_id=user_id,
+            client_ip=client_ip,
+            audit_db=audit_db,
+            session_id=session_id,
+            rag_trace={},
+            contains_complex_sql=False,
         )
         
         try:
@@ -1010,7 +1096,8 @@ class RAGWorkflow:
                     "error": result.get("execution_error"),
                     "contains_complex_sql": result.get("contains_complex_sql", False),  # 添加复杂SQL标记
                     "thinking_steps": result.get("thinking_steps", []),  # 添加思考步骤
-                    "sql_execution_result": sql_execution_result  # 传递完整的sql_execution_result，包含unbound_params
+                    "sql_execution_result": sql_execution_result,  # 传递完整的sql_execution_result，包含unbound_params
+                    "evidence_chain": result.get("rag_trace", {}),
                 }
             
             # 确保返回contains_complex_sql字段和final_sql字段
@@ -1028,6 +1115,9 @@ class RAGWorkflow:
             # 确保sql字段也存在（向后兼容）
             if "sql" not in final_result or not final_result.get("sql"):
                 final_result["sql"] = final_result.get("final_sql", "")
+
+            if "evidence_chain" not in final_result or not final_result.get("evidence_chain"):
+                final_result["evidence_chain"] = result.get("rag_trace", {})
             
             logger.info(f"工作流返回结果：SQL={final_result.get('final_sql', '')[:100] if final_result.get('final_sql') else '空'}, 错误={final_result.get('error', '无')}")
             

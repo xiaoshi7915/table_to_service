@@ -238,6 +238,15 @@
                   </div>
                 </div>
               </div>
+
+              <el-collapse
+                v-if="message.role === 'assistant' && hasEvidenceChain(message)"
+                class="evidence-chain-collapse"
+              >
+                <el-collapse-item title="检索与工具证据链" name="evidence">
+                  <pre class="evidence-pre">{{ formatEvidenceChain(message) }}</pre>
+                </el-collapse-item>
+              </el-collapse>
               
               <!-- 图表展示 -->
               <div v-if="message.chart_config" class="chart-section">
@@ -2163,6 +2172,28 @@ const renderChart = (message) => {
   }
 }
 
+const hasEvidenceChain = (message) => {
+  const ev = message?.evidence_chain
+  if (ev && typeof ev === 'object' && Object.keys(ev).length > 0) return true
+  const rm = message?.rag_metadata
+  if (rm && rm.evidence_chain && typeof rm.evidence_chain === 'object' && Object.keys(rm.evidence_chain).length > 0) {
+    return true
+  }
+  return false
+}
+
+const formatEvidenceChain = (message) => {
+  const ev =
+    message?.evidence_chain ||
+    (message?.rag_metadata && message.rag_metadata.evidence_chain) ||
+    {}
+  try {
+    return JSON.stringify(ev, null, 2)
+  } catch {
+    return String(ev)
+  }
+}
+
 // 格式化时间
 // 格式化解释文本（支持Markdown格式）
 const formatExplanation = (text) => {
@@ -2587,6 +2618,20 @@ onMounted(async () => {
   overflow-x: auto;
   font-family: 'Courier New', monospace;
   font-size: 14px;
+}
+
+.evidence-chain-collapse {
+  margin-top: 8px;
+}
+
+.evidence-pre {
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .sql-actions {

@@ -313,10 +313,30 @@ class ChatMessage(Base):
     tokens_used = Column(Integer, nullable=True, comment="使用的token数")
     response_time = Column(String(20), nullable=True, comment="响应时间（秒）")
     recommended_questions = Column(Text, nullable=True, comment="推荐问题（JSON格式）")
+    rag_metadata = Column(Text, nullable=True, comment="RAG证据链与工具轨迹（JSON）")
     created_at = Column(DateTime(timezone=True), server_default=func.now(), comment="创建时间")
     
     # 关系
     session = relationship("ChatSession", back_populates="messages")
+
+
+class Nl2SqlAuditLog(Base):
+    """问数 SQL 审计落库"""
+    __tablename__ = "nl2sql_audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, comment="用户ID")
+    session_id = Column(Integer, ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True, comment="会话ID")
+    message_id = Column(Integer, ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True, comment="消息ID")
+    data_source_id = Column(Integer, ForeignKey("database_configs.id", ondelete="SET NULL"), nullable=True, comment="数据源ID")
+    sql_hash = Column(String(64), nullable=True, comment="SQL SHA256")
+    sql_preview = Column(String(500), nullable=True, comment="SQL 脱敏预览")
+    success = Column(Boolean, default=False, comment="是否执行成功")
+    row_count = Column(Integer, default=0, comment="返回行数")
+    error = Column(Text, nullable=True, comment="错误信息")
+    client_ip = Column(String(64), nullable=True, comment="客户端IP")
+    evidence_json = Column(Text, nullable=True, comment="证据链JSON")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), comment="创建时间")
 
 
 class Dashboard(Base):
