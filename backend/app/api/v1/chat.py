@@ -4,7 +4,7 @@
 """
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, Query, Body
+from fastapi import APIRouter, Depends, HTTPException, Query, Body, Request
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import desc, func
 from loguru import logger
@@ -15,6 +15,9 @@ import asyncio
 from app.core.database import get_local_db
 from app.core.security import get_current_active_user
 from app.models import User, ChatSession, ChatMessage, DatabaseConfig, AIModelConfig, Terminology, SQLExample, BusinessKnowledge
+from app.core.config import settings
+from app.core.nl2sql_metrics import get_snapshot, record_nl2sql_request, record_data_intent
+from app.core.rag_langchain.query_intent import is_data_query_intent
 from app.schemas import ResponseModel
 from app.core.llm.factory import LLMFactory
 from app.api.v1.chat_recommendations import generate_dynamic_recommendations
@@ -727,6 +730,7 @@ async def batch_delete_sessions(
 async def send_message(
     session_id: int,
     request: SendMessageRequest,
+    http_request: Request,
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_local_db)
 ):
@@ -754,7 +758,13 @@ async def send_message(
             
             if not db_config:
                 raise HTTPException(status_code=404, detail="数据源不存在")
-            
+
+            client_ip = None
+            try:
+                client_ip = http_request.client.host if http_request.client else None
+            except Exception:
+                client_ip = None
+
             # 3. 获取选择的表列表（优先使用请求中的，否则从会话中获取）
             selected_tables = request.selected_tables
             if not selected_tables and session.selected_tables:
@@ -823,7 +833,43 @@ async def send_message(
             except Exception as e:
                 logger.warning(f"问题改写失败: {e}，使用原始问题")
                 # 改写失败不影响主流程，继续使用原始问题
-        
+
+            record_nl2sql_request()
+            if settings.NL2SQL_INTENT_GATE_ENABLED:
+                intent_ok, _reason = is_data_query_intent(rewritten_question)
+                record_data_intent(intent_ok)
+                if not intent_ok:
+                    user_message = ChatMessage(
+                        session_id=session_id,
+                        role="user",
+                        content=request.question,
+                    )
+                    db.add(user_message)
+                    db.commit()
+                    assistant_message = ChatMessage(
+                        session_id=session_id,
+                        role="assistant",
+                        content="您好！这里是智能问数助手。请用一句话描述您要统计或查询的数据（例如「上月各部门销售额排名」），我会为您生成可执行 SQL。",
+                    )
+                    db.add(assistant_message)
+                    session.updated_at = datetime.now()
+                    db.commit()
+                    db.refresh(assistant_message)
+                    return ResponseModel(
+                        success=True,
+                        message="已回复",
+                        data={
+                            "id": assistant_message.id,
+                            "sql": None,
+                            "explanation": assistant_message.content,
+                            "data": [],
+                            "data_total": 0,
+                            "thinking_steps": [],
+                            "nl2sql_metrics": get_snapshot(),
+                            "evidence_chain": {"intent_gate": "non_data_short_circuit"},
+                        },
+                    )
+
             # 5. 保存用户消息（保存原始问题，但使用改写后的问题进行SQL生成）
             user_message = ChatMessage(
                 session_id=session_id,
@@ -854,7 +900,6 @@ async def send_message(
             from app.core.rag_langchain.vector_store import VectorStoreManager
             from app.core.rag_langchain.hybrid_retriever import HybridRetriever
             from app.core.rag_langchain.rag_workflow import RAGWorkflow
-            from app.core.config import settings
             try:
                 from langchain_core.documents import Document
                 try:
@@ -897,10 +942,8 @@ async def send_message(
             sql_example_retriever = None
             knowledge_retriever = None
         
-            if vector_manager:
-                try:
-                    # 并行加载文档用于BM25检索（优化性能）
-                    import concurrent.futures
+            try:
+                    # 加载文档用于 BM25 / 混合检索（不依赖向量库是否可用；须在同一线程使用 db）
                     cache_service = get_cache_service()
                     
                     # 生成缓存键（基于查询条件）
@@ -1021,22 +1064,11 @@ async def send_message(
                         # 返回序列化数据（字典格式），后续统一处理
                         return serializable_results
                     
-                    # 使用线程池并行执行查询
-                    try:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-                            term_future = executor.submit(query_terminologies)
-                            sql_future = executor.submit(query_sql_examples)
-                            knowledge_future = executor.submit(query_knowledge)
-                            
-                            terminologies = term_future.result()
-                            sql_examples = sql_future.result()
-                            knowledge_items = knowledge_future.result()
-                    except Exception as e:
-                        logger.warning(f"并行查询失败，降级到串行查询: {e}")
-                        # 降级到串行查询
-                        terminologies = query_terminologies()
-                        sql_examples = query_sql_examples()
-                        knowledge_items = query_knowledge()
+                    # 禁止在 ThreadPoolExecutor 中使用同一 ORM Session：Session 非线程安全，
+                    # 会导致 pymysql InterfaceError / “invalid transaction” 并污染整次请求。
+                    terminologies = query_terminologies()
+                    sql_examples = query_sql_examples()
+                    knowledge_items = query_knowledge()
                     
                     # 转换为LangChain Document（处理ORM对象和字典两种格式）
                     def create_term_doc(item):
@@ -1080,61 +1112,79 @@ async def send_message(
                     knowledge_docs = [create_knowledge_doc(k) for k in knowledge_items]
                     
                     # 创建混合检索器（仅在向量存储可用时）
-                    if term_docs:
+                    if vector_manager and term_docs:
                         term_store = vector_manager.get_store("terminologies")
                         if term_store:
                             terminology_retriever = HybridRetriever(
                                 vector_store=term_store,
                                 documents=term_docs
                             )
-                    
-                    if sql_docs:
+
+                    if vector_manager and sql_docs:
                         sql_store = vector_manager.get_store("sql_examples")
                         if sql_store:
                             sql_example_retriever = HybridRetriever(
                                 vector_store=sql_store,
                                 documents=sql_docs
                             )
-                    
-                    if knowledge_docs:
+
+                    if vector_manager and knowledge_docs:
                         knowledge_store = vector_manager.get_store("knowledge")
                         if knowledge_store:
                             knowledge_retriever = HybridRetriever(
                                 vector_store=knowledge_store,
                                 documents=knowledge_docs
                             )
-                    
-                except Exception as e:
+
+                    from app.core.rag_langchain.bm25_only_retriever import BM25OnlyRetriever
+
+                    if terminology_retriever is None and term_docs:
+                        terminology_retriever = BM25OnlyRetriever(term_docs)
+                    if sql_example_retriever is None and sql_docs:
+                        sql_example_retriever = BM25OnlyRetriever(sql_docs)
+                    if knowledge_retriever is None and knowledge_docs:
+                        knowledge_retriever = BM25OnlyRetriever(knowledge_docs)
+
+            except Exception as e:
                     logger.warning(f"创建检索器失败: {e}，将使用简化版本")
-            
-            # 如果检索器创建失败，使用空检索器（降级方案）
-            if not terminology_retriever:
-                try:
-                    from langchain_core.retrievers import BaseRetriever
-                except ImportError:
-                    from langchain.schema import BaseRetriever
-            
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+
+            try:
+                from langchain_core.retrievers import BaseRetriever
+            except ImportError:
+                from langchain.schema import BaseRetriever
+
             class EmptyRetriever(BaseRetriever):
                 def _get_relevant_documents(self, query: str):
                     return []
+
                 async def _aget_relevant_documents(self, query: str):
                     return []
+
                 def get_relevant_documents(self, query: str):
                     return []
+
                 async def aget_relevant_documents(self, query: str):
                     return []
-            
-            terminology_retriever = EmptyRetriever()
-            sql_example_retriever = EmptyRetriever()
-            knowledge_retriever = EmptyRetriever()
+
+            if terminology_retriever is None:
+                terminology_retriever = EmptyRetriever()
+            if sql_example_retriever is None:
+                sql_example_retriever = EmptyRetriever()
+            if knowledge_retriever is None:
+                knowledge_retriever = EmptyRetriever()
         
             # 10. 创建RAG工作流
             rag_workflow = RAGWorkflow(
-            llm=langchain_llm,
-            terminology_retriever=terminology_retriever,
-            sql_example_retriever=sql_example_retriever,
-            knowledge_retriever=knowledge_retriever,
-            max_retries=3
+                llm=langchain_llm,
+                terminology_retriever=terminology_retriever,
+                sql_example_retriever=sql_example_retriever,
+                knowledge_retriever=knowledge_retriever,
+                max_retries=3,
+                llm_client=llm_client,
             )
         
             # 11. 获取对话历史（用于参数提取）
@@ -1155,10 +1205,14 @@ async def send_message(
             
             # 12. 运行工作流（使用改写后的问题，传递选择的表列表和对话历史）
             workflow_result = rag_workflow.run(
-            question=rewritten_question,  # 使用改写后的问题
-            db_config=db_config,
-            selected_tables=selected_tables,  # 使用从会话或请求中获取的表列表
-            conversation_history=conversation_history  # 传递对话历史
+                question=rewritten_question,
+                db_config=db_config,
+                selected_tables=selected_tables,
+                conversation_history=conversation_history,
+                user_id=current_user.id,
+                client_ip=client_ip,
+                audit_db=db,
+                session_id=session_id,
             )
         
             # 12. 提取结果
@@ -1263,7 +1317,21 @@ async def send_message(
                         enable_cache=True,  # 启用缓存
                         cache_ttl=600  # 10分钟
                     )
-                    result = executor.execute(final_sql, user_id=current_user.id)
+                    audit_extra = {
+                        "user_id": current_user.id,
+                        "session_id": session_id,
+                        "data_source_id": db_config.id,
+                        "client_ip": client_ip,
+                        "evidence_json": {"path": "edited_sql"},
+                    }
+                    result = executor.execute(
+                        final_sql,
+                        user_id=current_user.id,
+                        client_ip=client_ip,
+                        allowed_tables=selected_tables,
+                        audit_session=db,
+                        audit_extra=audit_extra,
+                    )
                     
                     if result["success"]:
                         data = result["data"]
@@ -1681,6 +1749,10 @@ SQL执行失败，错误信息：{execution_error or error}
             final_content = explanation_content or "SQL生成并执行成功"
             logger.info(f"步骤6 - 创建ChatMessage前的final_content: {final_content[:100] if final_content else 'None'}")
             
+            rag_blob = {
+                "evidence_chain": workflow_result.get("evidence_chain") or {},
+                "thinking_steps": workflow_result.get("thinking_steps", []),
+            }
             assistant_message = ChatMessage(
                 session_id=session_id,
                 role="assistant",
@@ -1689,7 +1761,8 @@ SQL执行失败，错误信息：{execution_error or error}
                 chart_type=chart_config.get("type") if chart_config else None,
                 chart_config=json.dumps(chart_config, ensure_ascii=False) if chart_config else None,
                 query_result=json.dumps(data[:100], ensure_ascii=False) if data else None,  # 只保存前100条数据
-                tokens_used=0  # 注意：token使用量统计功能待实现，需要从LLM客户端获取
+                tokens_used=0,  # 注意：token使用量统计功能待实现，需要从LLM客户端获取
+                rag_metadata=json.dumps(rag_blob, ensure_ascii=False),
             )
             db.add(assistant_message)
             
@@ -1778,6 +1851,8 @@ SQL执行失败，错误信息：{execution_error or error}
                     "retry_count": workflow_result.get("retry_count", 0),  # 重试次数
                     "recommended_questions": [],  # 推荐问题将在后台生成，前端可通过轮询获取
                     "question_rewrite": question_rewrite_info,  # 问题改写信息（如果有）
+                    "evidence_chain": workflow_result.get("evidence_chain") or {},
+                    "nl2sql_metrics": get_snapshot(),
                     "background_tasks": {
                         "data_summary": data and len(data) > 0,  # 是否在后台生成数据总结
                         "recommendations": True  # 是否在后台生成推荐问题
@@ -1862,6 +1937,14 @@ def _generate_chart_config(chart_type: str, data: List[Dict[str, Any]]) -> Dict[
             }
 
 
+@router.get("/nl2sql-metrics", response_model=ResponseModel)
+async def nl2sql_metrics_snapshot(
+    current_user: User = Depends(get_current_active_user),
+):
+    """问数链路进程内指标快照（用于基线对比与运维巡检）。"""
+    return ResponseModel(success=True, message="ok", data=get_snapshot())
+
+
 @router.get("/sessions/{session_id}/messages", response_model=ResponseModel)
 async def get_messages(
     session_id: int,
@@ -1916,7 +1999,18 @@ async def get_messages(
                         recommended_questions = []
                 except:
                     recommended_questions = []
-            
+
+            rag_meta = None
+            evidence_chain = {}
+            raw_rag = getattr(msg, "rag_metadata", None)
+            if raw_rag:
+                try:
+                    rag_meta = json.loads(raw_rag)
+                    if isinstance(rag_meta, dict):
+                        evidence_chain = rag_meta.get("evidence_chain") or {}
+                except Exception:
+                    rag_meta = None
+
             message_list.append({
                 "id": msg.id,
                 "session_id": msg.session_id,
@@ -1930,6 +2024,8 @@ async def get_messages(
                 "data_total": len(query_result) if query_result else 0,
                 "tokens_used": msg.tokens_used,
                 "recommended_questions": recommended_questions,  # 推荐问题列表
+                "rag_metadata": rag_meta,
+                "evidence_chain": evidence_chain,
                 "created_at": msg.created_at.isoformat()
             })
         

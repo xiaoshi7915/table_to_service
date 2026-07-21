@@ -11,8 +11,14 @@ from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 from loguru import logger
 
-from app.models import DatabaseConfig
+from app.models import DatabaseConfig, Nl2SqlAuditLog
 from app.core.db_factory import DatabaseConnectionFactory
+from app.core.nl2sql_metrics import (
+    record_audit_written,
+    record_nl2sql_query_execution,
+    record_sql_permission_block,
+    record_sql_security_block,
+)
 from app.core.sql_dialect import SQLDialectFactory
 from app.core.data_masking import DataMaskingService
 from app.core.log_sanitizer import safe_log_sql
@@ -54,7 +60,10 @@ class SQLExecutor:
         sql: str,
         params: Optional[Dict[str, Any]] = None,
         user_id: Optional[int] = None,
-        client_ip: Optional[str] = None
+        client_ip: Optional[str] = None,
+        allowed_tables: Optional[List[str]] = None,
+        audit_session: Any = None,
+        audit_extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         执行SQL查询
@@ -88,21 +97,32 @@ class SQLExecutor:
             执行结果字典
         """
         with track_time(f"SQL执行: {safe_log_sql(sql, 50)}"):
-            return self._execute_sql_internal(sql, params, user_id, client_ip)
+            return self._execute_sql_internal(
+                sql,
+                params,
+                user_id,
+                client_ip,
+                allowed_tables=allowed_tables,
+                audit_session=audit_session,
+                audit_extra=audit_extra,
+            )
     
     def _execute_sql_internal(
         self,
         sql: str,
         params: Optional[Dict[str, Any]] = None,
         user_id: Optional[int] = None,
-        client_ip: Optional[str] = None
+        client_ip: Optional[str] = None,
+        allowed_tables: Optional[List[str]] = None,
+        audit_session: Any = None,
+        audit_extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """内部SQL执行方法"""
         start_time = time.time()
         
         # 0. 检查缓存（如果启用）
         if self.enable_cache and self.cache_service:
-            cache_key = self._generate_cache_key(sql, params)
+            cache_key = self._generate_cache_key(sql, params, allowed_tables)
             cached_result = self.cache_service.get(cache_key)
             if cached_result:
                 logger.info(f"从缓存获取SQL执行结果: {safe_log_sql(sql, 100)}")
@@ -110,16 +130,60 @@ class SQLExecutor:
                 # 更新执行时间为当前时间（但保持原始执行时间信息）
                 cached_result["execution_time"] = 0.001  # 缓存命中，几乎无耗时
                 cached_result["from_cache"] = True
+                record_nl2sql_query_execution(True)
                 return cached_result
         
         # 1. 安全验证
-        self._validate_sql_safety(sql)
-        
-        # 2. 权限验证
-        # 注意：查询权限验证功能待实现
-        # 计划：基于用户角色和数据库配置的权限表进行验证
-        # 当前：所有通过安全验证的查询都允许执行
-        
+        try:
+            self._validate_sql_safety(sql)
+        except ValueError as exc:
+            record_sql_security_block()
+            elapsed_time = time.time() - start_time
+            self._log_query(sql, user_id, client_ip, elapsed_time, 0, error=str(exc))
+            self._persist_audit_row(
+                audit_session,
+                audit_extra,
+                sql,
+                success=False,
+                row_count=0,
+                error=str(exc),
+                elapsed_time=elapsed_time,
+            )
+            record_nl2sql_query_execution(False)
+            return {
+                "success": False,
+                "error": str(exc),
+                "data": [],
+                "row_count": 0,
+                "execution_time": elapsed_time,
+                "from_cache": False,
+            }
+
+        # 2. 表级权限（会话已选表）
+        perm_err = self._validate_allowed_tables(sql, allowed_tables)
+        if perm_err:
+            record_sql_permission_block()
+            elapsed_time = time.time() - start_time
+            self._log_query(sql, user_id, client_ip, elapsed_time, 0, error=perm_err)
+            self._persist_audit_row(
+                audit_session,
+                audit_extra,
+                sql,
+                success=False,
+                row_count=0,
+                error=perm_err,
+                elapsed_time=elapsed_time,
+            )
+            record_nl2sql_query_execution(False)
+            return {
+                "success": False,
+                "error": perm_err,
+                "data": [],
+                "row_count": 0,
+                "execution_time": elapsed_time,
+                "from_cache": False,
+            }
+
         # 3. 执行SQL
         engine = None
         db = None
@@ -158,7 +222,17 @@ class SQLExecutor:
                 
                 # 5. 审计日志
                 self._log_query(sql, user_id, client_ip, elapsed_time, len(processed_data))
-                
+                self._persist_audit_row(
+                    audit_session,
+                    audit_extra,
+                    sql,
+                    success=True,
+                    row_count=len(processed_data),
+                    error=None,
+                    elapsed_time=elapsed_time,
+                )
+                record_nl2sql_query_execution(True)
+
                 # 6. 记录性能指标
                 get_performance_monitor().record_sql_execution(elapsed_time, from_cache=False)
                 
@@ -175,7 +249,7 @@ class SQLExecutor:
                 
                 # 7. 缓存结果（如果启用且执行成功）
                 if self.enable_cache and self.cache_service:
-                    cache_key = self._generate_cache_key(sql, params)
+                    cache_key = self._generate_cache_key(sql, params, allowed_tables)
                     # 只缓存较小的结果（避免内存占用过大）
                     if len(processed_data) <= 1000:
                         self.cache_service.set(cache_key, result, ttl=self.cache_ttl)
@@ -197,7 +271,17 @@ class SQLExecutor:
             
             # 审计日志（错误）
             self._log_query(sql, user_id, client_ip, elapsed_time, 0, error=error_msg)
-            
+            self._persist_audit_row(
+                audit_session,
+                audit_extra,
+                sql,
+                success=False,
+                row_count=0,
+                error=error_msg,
+                elapsed_time=elapsed_time,
+            )
+            record_nl2sql_query_execution(False)
+
             logger.error(f"SQL执行失败: {error_msg}", exc_info=True)
             return {
                 "success": False,
@@ -213,6 +297,80 @@ class SQLExecutor:
             # 如果确实需要dispose，应该在引擎缓存中实现
             pass
     
+    def _validate_allowed_tables(self, sql: str, allowed_tables: Optional[List[str]]) -> Optional[str]:
+        if not allowed_tables:
+            return None
+        allow = {t.strip().lower() for t in allowed_tables if t and str(t).strip()}
+        if not allow:
+            return None
+        try:
+            import sqlglot
+            from sqlglot import exp
+
+            parsed = sqlglot.parse_one(sql, read=self.db_type or "mysql")
+            used = {t.name.lower() for t in parsed.find_all(exp.Table) if t.name}
+            bad = used - allow
+            if bad:
+                return f"SQL 引用了未授权的表: {', '.join(sorted(bad))}。请在会话中勾选对应表后重试。"
+        except Exception as exc:
+            logger.warning("表权限解析失败，使用宽松校验: %s", exc)
+            upper = sql.upper()
+            for token in re.findall(r"(?:FROM|JOIN)\s+`?(\w+)`?", upper):
+                t = token.lower()
+                if t not in ("select", "where", "on", "as", "inner", "left", "right", "cross", "join") and t not in allow:
+                    return f"SQL 可能引用了未授权的表: {token}。请在会话中勾选对应表后重试。"
+        return None
+
+    def _persist_audit_row(
+        self,
+        audit_session: Any,
+        audit_extra: Optional[Dict[str, Any]],
+        sql: str,
+        success: bool,
+        row_count: int,
+        error: Optional[str],
+        elapsed_time: float,
+    ) -> None:
+        """
+        审计写入必须使用独立 DB 会话提交，禁止在请求级 Session 上 flush，
+        否则 flush 失败会导致该 Session 进入「需 rollback」状态，后续保存消息会 500。
+        audit_session 参数保留兼容，不再用于写入。
+        """
+        _ = audit_session
+        if not audit_extra:
+            return
+        try:
+            from app.core.database import LocalSessionLocal
+
+            ev = audit_extra.get("evidence_json")
+            if isinstance(ev, (dict, list)):
+                ev = json.dumps(ev, ensure_ascii=False)
+            row = Nl2SqlAuditLog(
+                user_id=audit_extra.get("user_id"),
+                session_id=audit_extra.get("session_id"),
+                message_id=audit_extra.get("message_id"),
+                data_source_id=audit_extra.get("data_source_id") or self.db_config.id,
+                sql_hash=hashlib.sha256((sql or "").encode("utf-8")).hexdigest(),
+                sql_preview=(safe_log_sql(sql, 400) or "")[:500],
+                success=bool(success),
+                row_count=int(row_count or 0),
+                error=(error or None),
+                client_ip=audit_extra.get("client_ip"),
+                evidence_json=ev if isinstance(ev, str) else None,
+            )
+            audit_db = LocalSessionLocal()
+            try:
+                audit_db.add(row)
+                audit_db.commit()
+                record_audit_written()
+            except Exception:
+                audit_db.rollback()
+                raise
+            finally:
+                audit_db.close()
+        except Exception as exc:
+            logger.warning("审计落库失败: %s", exc)
+
     def _validate_sql_safety(self, sql: str):
         """
         验证SQL安全性
@@ -417,14 +575,20 @@ class SQLExecutor:
         
         return data
     
-    def _generate_cache_key(self, sql: str, params: Optional[Dict[str, Any]] = None) -> str:
+    def _generate_cache_key(
+        self,
+        sql: str,
+        params: Optional[Dict[str, Any]] = None,
+        allowed_tables: Optional[List[str]] = None,
+    ) -> str:
         """
         生成SQL执行缓存键
         
         Args:
             sql: SQL语句
             params: 参数字典
-            
+            allowed_tables: 表权限上下文（参与哈希，避免错误复用缓存）
+
         Returns:
             缓存键字符串
         """
@@ -433,7 +597,8 @@ class SQLExecutor:
             "sql": sql.strip().upper(),  # 规范化SQL（去除空格，转大写）
             "params": params or {},
             "db_config_id": self.db_config.id,
-            "max_rows": self.max_rows
+            "max_rows": self.max_rows,
+            "allowed_tables": sorted({t.lower() for t in (allowed_tables or []) if t}),
         }
         
         # 生成hash

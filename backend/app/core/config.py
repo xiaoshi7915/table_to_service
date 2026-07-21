@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")  # Redis密码（可选）
     REDIS_DB: int = int(os.getenv("REDIS_DB", "0"))  # Redis数据库编号（默认0）
     CACHE_TTL: int = int(os.getenv("CACHE_TTL", "3600"))  # 缓存过期时间（秒，默认1小时）
+
+    # 问数链路：意图网关与强制工具调用（OpenAI 兼容客户端如 DeepSeek/Kimi 生效）
+    NL2SQL_INTENT_GATE_ENABLED: bool = os.getenv("NL2SQL_INTENT_GATE_ENABLED", "true").lower() == "true"
+    NL2SQL_FORCE_TOOL_ENABLED: bool = os.getenv("NL2SQL_FORCE_TOOL_ENABLED", "true").lower() == "true"
     
     # 数据库连接池配置（可选，用于优化性能）
     DB_POOL_SIZE: int = int(os.getenv("DB_POOL_SIZE", "10"))  # 连接池大小（默认10）

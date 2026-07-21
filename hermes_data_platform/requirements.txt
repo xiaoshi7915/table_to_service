@@ -1,0 +1,15 @@
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+pydantic==2.5.0
+aiomysql==0.2.0
+asyncpg==0.29.0
+sentence-transformers==2.2.2
+numpy==1.26.0
+sqlparse==0.4.4
+python-docx==1.1.0
+python-pptx==0.6.23
+weasyprint==60.2
+plotly==5.18.0
+kaleido==0.2.8  # plotly 静态图导出
+openpyxl==3.1.2
+pandas==2.1.4

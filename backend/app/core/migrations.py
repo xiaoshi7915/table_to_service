@@ -237,12 +237,109 @@ def run_migration_4_add_soft_delete():
         db.close()
 
 
+def run_migration_5_nl2sql_rag_metadata_and_audit():
+    """迁移5: chat_messages.rag_metadata 与 nl2sql_audit_logs（问数证据链与审计）"""
+    db = LocalSessionLocal()
+    try:
+        db_type = get_db_type()
+
+        if check_table_exists("chat_messages", db_type) and not check_column_exists(
+            "chat_messages", "rag_metadata", db_type
+        ):
+            logger.info("执行迁移: 添加 rag_metadata 字段到 chat_messages 表")
+            if db_type == "postgresql":
+                db.execute(
+                    text(
+                        "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS rag_metadata TEXT NULL"
+                    )
+                )
+            else:
+                db.execute(
+                    text(
+                        """
+                        ALTER TABLE chat_messages
+                        ADD COLUMN rag_metadata TEXT NULL
+                        COMMENT 'RAG证据链与工具轨迹（JSON）'
+                        """
+                    )
+                )
+
+        if not check_table_exists("nl2sql_audit_logs", db_type):
+            logger.info("执行迁移: 创建 nl2sql_audit_logs 表")
+            if db_type == "postgresql":
+                db.execute(
+                    text(
+                        """
+                        CREATE TABLE IF NOT EXISTS nl2sql_audit_logs (
+                            id SERIAL PRIMARY KEY,
+                            user_id INTEGER NULL,
+                            session_id INTEGER NULL,
+                            message_id INTEGER NULL,
+                            data_source_id INTEGER NULL,
+                            sql_hash VARCHAR(64) NULL,
+                            sql_preview VARCHAR(500) NULL,
+                            success BOOLEAN DEFAULT FALSE,
+                            row_count INTEGER DEFAULT 0,
+                            error TEXT NULL,
+                            client_ip VARCHAR(64) NULL,
+                            evidence_json TEXT NULL,
+                            created_at TIMESTAMPTZ DEFAULT NOW()
+                        )
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_nl2sql_audit_logs_user ON nl2sql_audit_logs (user_id)"
+                    )
+                )
+                db.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_nl2sql_audit_logs_session ON nl2sql_audit_logs (session_id)"
+                    )
+                )
+            else:
+                db.execute(
+                    text(
+                        """
+                        CREATE TABLE IF NOT EXISTS nl2sql_audit_logs (
+                            id INT AUTO_INCREMENT PRIMARY KEY,
+                            user_id INT NULL COMMENT '用户ID',
+                            session_id INT NULL COMMENT '会话ID',
+                            message_id INT NULL COMMENT '消息ID',
+                            data_source_id INT NULL COMMENT '数据源ID',
+                            sql_hash VARCHAR(64) NULL COMMENT 'SQL SHA256',
+                            sql_preview VARCHAR(500) NULL COMMENT 'SQL 脱敏预览',
+                            success TINYINT(1) DEFAULT 0 COMMENT '是否执行成功',
+                            row_count INT DEFAULT 0 COMMENT '返回行数',
+                            error TEXT NULL COMMENT '错误信息',
+                            client_ip VARCHAR(64) NULL COMMENT '客户端IP',
+                            evidence_json TEXT NULL COMMENT '证据链JSON',
+                            created_at DATETIME(6) NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '创建时间',
+                            INDEX ix_nl2sql_audit_user (user_id),
+                            INDEX ix_nl2sql_audit_session (session_id)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                        """
+                    )
+                )
+
+        db.commit()
+        logger.info("迁移5完成: rag_metadata 与 nl2sql_audit_logs")
+    except Exception as e:
+        db.rollback()
+        logger.error(f"迁移5失败: {e}", exc_info=True)
+        raise
+    finally:
+        db.close()
+
+
 # 所有迁移函数列表（按执行顺序）
 MIGRATIONS: List[Callable[[], None]] = [
     run_migration_1_add_db_type_support,
     run_migration_2_add_scene_field,
     run_migration_3_add_recommended_questions,
     run_migration_4_add_soft_delete,
+    run_migration_5_nl2sql_rag_metadata_and_audit,
 ]
 
 
